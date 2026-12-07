@@ -12,23 +12,40 @@ from app.seed import SEED_ROWS
 
 class Store:
     def __init__(self):
-        self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._path: Path | None = None
+        self._ready: set[Path] = set()
         self.active = ContextVar("workbench_transaction", default=None)
-        with closing(self.connect()) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
-            )
-            db.executemany(
-                "INSERT OR IGNORE INTO modules VALUES (?,?)",
-                [
-                    (name, json.dumps(rows, ensure_ascii=False))
-                    for name, rows in SEED_ROWS.items()
-                ],
-            )
+        self.connect()
+
+    @property
+    def path(self) -> Path:
+        """数据库位置：优先使用显式覆盖，其次读取每次调用时的环境变量。"""
+        if self._path is not None:
+            return self._path
+        return Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
+
+    @path.setter
+    def path(self, value: str | Path) -> None:
+        self._path = Path(value)
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=10)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=10)
+        if self.path not in self._ready:
+            # 首次打开某个数据库文件时建表并写入示例数据，之后只做普通连接。
+            with db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
+                )
+                db.executemany(
+                    "INSERT OR IGNORE INTO modules VALUES (?,?)",
+                    [
+                        (name, json.dumps(rows, ensure_ascii=False))
+                        for name, rows in SEED_ROWS.items()
+                    ],
+                )
+            self._ready.add(self.path)
+        return db
 
     @contextmanager
     def edit(self, module):

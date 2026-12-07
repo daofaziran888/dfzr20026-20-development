@@ -24,6 +24,7 @@ class Lease(BaseModel):
 
 class Receipt(BaseModel):
     token: str = Field(min_length=1, max_length=100)
+    result: str = Field(default="已完成", max_length=2000)
 
 
 @contextmanager
@@ -35,7 +36,10 @@ def database():
     try:
         with conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY, reference TEXT UNIQUE NOT NULL, message TEXT NOT NULL, worker TEXT, token TEXT, expires REAL, done INTEGER NOT NULL DEFAULT 0)"
+                "CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY, reference TEXT UNIQUE NOT NULL, message TEXT NOT NULL, worker TEXT, token TEXT, expires REAL, done INTEGER NOT NULL DEFAULT 0, result TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS delivery_returned (reference TEXT PRIMARY KEY, worker TEXT NOT NULL, result TEXT NOT NULL, returned_at REAL NOT NULL)"
             )
             conn.execute("BEGIN IMMEDIATE")
             yield conn
@@ -57,6 +61,7 @@ def public(row):
         message=row["message"],
         state=state,
         worker=row["worker"],
+        result=row["result"],
     )
 
 
@@ -79,10 +84,20 @@ def enqueue(item: Delivery):
 def jobs():
     with database() as conn:
         return [
-            public(row)
+            {
+                **public(row),
+                "returned_by": returned["worker"] if returned else None,
+                "return_result": returned["result"] if returned else None,
+            }
             for row in conn.execute(
                 "SELECT * FROM deliveries ORDER BY id DESC LIMIT 100"
             )
+            for returned in [
+                conn.execute(
+                    "SELECT worker, result FROM delivery_returned WHERE reference=?",
+                    (row["reference"],),
+                ).fetchone()
+            ]
         ]
 
 
@@ -110,9 +125,96 @@ def acknowledge(job_id: int, receipt: Receipt):
         row = conn.execute("SELECT * FROM deliveries WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "投递不存在")
-        if row["token"] != receipt.token or (
-            not row["done"] and row["expires"] <= time.time()
-        ):
+        returned = conn.execute(
+            "SELECT * FROM delivery_returned WHERE reference=?", (row["reference"],)
+        ).fetchone()
+        if returned is not None:
+            if returned["result"] != receipt.result:
+                raise HTTPException(
+                    409, f"该回单已由{returned['worker']}交回「{returned['result']}」，不能改写"
+                )
+            return {
+                "id": job_id,
+                "reference": row["reference"],
+                "state": "已完成",
+                "result": returned["result"],
+                "worker": returned["worker"],
+                "returned_at": returned["returned_at"],
+                "replayed": True,
+            }
+        if row["token"] != receipt.token or row["expires"] <= time.time():
             raise HTTPException(409, "租约已失效，重新领取后确认")
-        conn.execute("UPDATE deliveries SET done=1 WHERE id=?", (job_id,))
-        return dict(id=job_id, state="已完成")
+        now = time.time()
+        conn.execute("UPDATE deliveries SET done=1,result=? WHERE id=?", (receipt.result, job_id))
+        conn.execute(
+            "INSERT INTO delivery_returned(reference,worker,result,returned_at) VALUES (?,?,?,?)",
+            (row["reference"], row["worker"], receipt.result, now),
+        )
+        return {
+            "id": job_id,
+            "reference": row["reference"],
+            "state": "已完成",
+            "result": receipt.result,
+            "worker": row["worker"],
+            "returned_at": now,
+            "replayed": False,
+        }
+
+
+def inspect_delivery(reference: str) -> dict | None:
+    """读取一条投递的权威状态：仅入队、已被谁领走、是否已交回结论。"""
+    with database() as conn:
+        row = conn.execute(
+            "SELECT * FROM deliveries WHERE reference=?", (reference,)
+        ).fetchone()
+        if row is None:
+            return None
+        returned = conn.execute(
+            "SELECT * FROM delivery_returned WHERE reference=?", (reference,)
+        ).fetchone()
+        if returned is not None:
+            return {
+                "reference": reference,
+                "claimed": True,
+                "worker": returned["worker"],
+                "claimed_at": None,
+                "returned": True,
+                "result": returned["result"],
+                "returned_at": returned["returned_at"],
+            }
+        claimed = not row["done"] and (row["expires"] or 0) > time.time()
+        return {
+            "reference": reference,
+            "claimed": claimed,
+            "worker": row["worker"] if claimed else None,
+            "claimed_at": (row["expires"] - 60) if claimed else None,
+            "returned": False,
+            "result": None,
+            "returned_at": None,
+        }
+
+
+def retire_delivery(reference: str, reason: str) -> bool:
+    """撤回只在队列里的核查：释放租约并标记完成，不再出现在待领取队列。"""
+    with database() as conn:
+        row = conn.execute(
+            "SELECT * FROM deliveries WHERE reference=?", (reference,)
+        ).fetchone()
+        if row is None:
+            return False
+        if conn.execute(
+            "SELECT 1 FROM delivery_returned WHERE reference=?", (reference,)
+        ).fetchone():
+            return False
+        conn.execute(
+            "UPDATE deliveries SET done=1,result=?,token=NULL,expires=NULL WHERE reference=?",
+            (reason, reference),
+        )
+        return True
+
+
+def reset_deliveries() -> None:
+    """清空投递队列（仅用于测试隔离）。"""
+    with database() as conn:
+        conn.execute("DELETE FROM deliveries")
+        conn.execute("DELETE FROM delivery_returned")
